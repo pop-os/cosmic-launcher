@@ -38,7 +38,7 @@ use cosmic::widget::icon::IconFallback;
 use cosmic::widget::space::{horizontal as horizontal_space, vertical as vertical_space};
 use cosmic::widget::text_input::{self, StyleSheet as TextInputStyleSheet};
 use cosmic::widget::{autosize, button, divider, icon, id_container, mouse_area, scrollable, text};
-use cosmic::{Element, keyboard_nav};
+use cosmic::{Application, Element, keyboard_nav};
 use cosmic_launch::gpu;
 use iced::keyboard::{Key, Modifiers};
 use iced::{Alignment, Color};
@@ -145,6 +145,19 @@ pub enum SurfaceState {
     WaitingToBeShown,
 }
 
+#[derive(Clone, Default)]
+enum SwitchInput {
+    #[default]
+    Legacy,
+    Ordered {
+        // The seat can release Alt before the window list arrives.
+        held: Option<String>,
+        waiting_for_results: bool,
+        taking_over: bool,
+    },
+    Dismissed(String),
+}
+
 #[derive(Clone)]
 pub struct CosmicLauncher {
     core: Core,
@@ -159,6 +172,9 @@ pub struct CosmicLauncher {
     last_hide: Instant,
     alt_tab: bool,
     alt_tab_released: bool,
+    switch_input: SwitchInput,
+    warming_window_list: bool,
+    searched_text: bool,
     window_id: window::Id,
     queue: VecDeque<Message>,
     result_ids: Vec<Id>,
@@ -197,11 +213,18 @@ pub enum Message {
     ShiftAltTab,
     Opened(Size, window::Id),
     AltRelease,
+    CommitSwitch,
+    CancelSwitch,
+    Escape(window::Id),
+    ActivateRow(window::Id, usize),
     Overlap(OverlapNotifyEvent),
 }
 
 impl CosmicLauncher {
-    fn request(&self, r: launcher::Request) {
+    fn request(&mut self, r: launcher::Request) {
+        if !self.alt_tab && matches!(&r, launcher::Request::Search(query) if !query.is_empty()) {
+            self.searched_text = true;
+        }
         debug!("request: {:?}", r);
         if let Some(tx) = &self.tx {
             if let Err(e) = tx.blocking_send(r) {
@@ -271,6 +294,11 @@ impl CosmicLauncher {
     }
 
     fn hide(&mut self) -> Task<Message> {
+        if let SwitchInput::Ordered { held, .. } = &mut self.switch_input {
+            self.switch_input = held
+                .take()
+                .map_or(SwitchInput::Legacy, SwitchInput::Dismissed);
+        }
         self.input_value.clear();
         self.focused = 0;
         self.alt_tab = false;
@@ -284,6 +312,7 @@ impl CosmicLauncher {
 
         if self.surface_state == SurfaceState::Visible {
             tasks.push(destroy_layer_surface(self.window_id));
+            self.window_id = SurfaceId::unique();
             if self.menu.take().is_some() {
                 tasks.push(commands::popup::destroy_popup(*MENU_ID));
             }
@@ -292,6 +321,74 @@ impl CosmicLauncher {
         self.surface_state = SurfaceState::Hidden;
 
         Task::batch(tasks)
+    }
+
+    fn start_switch_search(&mut self) {
+        self.alt_tab = true;
+        if self.surface_state == SurfaceState::Hidden {
+            self.surface_state = SurfaceState::WaitingToBeShown;
+        }
+        if !self.warming_window_list {
+            self.request(launcher::Request::Search(String::new()));
+        }
+    }
+
+    fn switch_input(&mut self, action: &str, seat: &str) -> Option<Task<Message>> {
+        let event = match action {
+            r#""AltTab""# => Message::AltTab,
+            r#""ShiftAltTab""# => Message::ShiftAltTab,
+            r#""SwitcherCommit""# => Message::CommitSwitch,
+            r#""SwitcherCancel""# => Message::CancelSwitch,
+            _ => return None,
+        };
+        let terminal = matches!(event, Message::CommitSwitch | Message::CancelSwitch);
+        match &self.switch_input {
+            SwitchInput::Dismissed(owner) if owner == seat => {
+                if terminal {
+                    self.switch_input = SwitchInput::Legacy;
+                }
+                return Some(Task::none());
+            }
+            SwitchInput::Ordered { .. } => {}
+            _ => {
+                if terminal {
+                    return Some(Task::none());
+                }
+                // A text search can finish after its chooser closes.
+                let searched_text = std::mem::take(&mut self.searched_text);
+                let taking_over = searched_text || self.surface_state != SurfaceState::Hidden;
+                self.switch_input = SwitchInput::Ordered {
+                    held: None,
+                    waiting_for_results: true,
+                    taking_over,
+                };
+                self.queue.clear();
+                self.focused = 0;
+                self.start_switch_search();
+            }
+        }
+
+        let SwitchInput::Ordered {
+            held,
+            waiting_for_results,
+            ..
+        } = &mut self.switch_input
+        else {
+            unreachable!()
+        };
+        if held.as_deref().is_some_and(|owner| owner != seat) || (terminal && held.is_none()) {
+            return Some(Task::none());
+        }
+        *held = (!terminal).then(|| seat.to_owned());
+        if !*waiting_for_results {
+            return Some(self.update(event));
+        }
+        if self.queue.len() >= 256 {
+            tracing::warn!("Cancelling stalled window switcher");
+            return Some(self.hide());
+        }
+        self.queue.push_back(event);
+        Some(Task::none())
     }
 
     fn focus_next(&mut self) {
@@ -409,6 +506,9 @@ impl cosmic::Application for CosmicLauncher {
             last_hide: Instant::now(),
             alt_tab: false,
             alt_tab_released: false,
+            switch_input: SwitchInput::Legacy,
+            warming_window_list: false,
+            searched_text: false,
             window_id: SurfaceId::unique(),
             queue: VecDeque::new(),
             result_ids: (0..10)
@@ -468,6 +568,27 @@ impl cosmic::Application for CosmicLauncher {
                     self.request(launcher::Request::Complete(id));
                 }
             }
+            Message::ActivateRow(surface, index) => {
+                if self.window_id == surface
+                    && self.surface_state == SurfaceState::Visible
+                    && !matches!(
+                        self.switch_input,
+                        SwitchInput::Ordered {
+                            waiting_for_results: true,
+                            ..
+                        }
+                    )
+                {
+                    return self.update(Message::Activate(Some(index)));
+                }
+            }
+            Message::Escape(surface) => {
+                if surface == self.window_id
+                    && !matches!(self.switch_input, SwitchInput::Ordered { .. })
+                {
+                    return self.update(Message::Hide);
+                }
+            }
             Message::Activate(i) => {
                 let alt_tab = self.alt_tab;
                 if let Some(item) = self.launcher_items.get(i.unwrap_or(self.focused)) {
@@ -518,10 +639,15 @@ impl cosmic::Application for CosmicLauncher {
             Message::LauncherEvent(e) => match e {
                 launcher::Event::Started(tx) => {
                     self.tx.replace(tx);
+                    self.warming_window_list = self.surface_state == SurfaceState::Hidden;
                     self.request(launcher::Request::Search(self.input_value.clone()));
                 }
                 launcher::Event::ServiceIsClosed => {
+                    self.warming_window_list = false;
                     self.request(launcher::Request::ServiceIsClosed);
+                    if matches!(self.switch_input, SwitchInput::Ordered { .. }) {
+                        return self.hide();
+                    }
                 }
                 launcher::Event::Response(response) => match response {
                     pop_launcher::Response::Close => {
@@ -585,6 +711,21 @@ impl cosmic::Application for CosmicLauncher {
                         }
                     }
                     pop_launcher::Response::Update(mut list) => {
+                        let warmup = std::mem::take(&mut self.warming_window_list);
+                        if let SwitchInput::Ordered {
+                            waiting_for_results,
+                            taking_over,
+                            ..
+                        } = &mut self.switch_input
+                        {
+                            if warmup || std::mem::take(taking_over) {
+                                // Search replies have no query ID. Fetch the window list again
+                                // in case this reply came from the previous search.
+                                self.request(launcher::Request::Search(String::new()));
+                                return Task::none();
+                            }
+                            *waiting_for_results = false;
+                        }
                         if self.alt_tab && list.is_empty() {
                             return self.hide();
                         }
@@ -653,8 +794,12 @@ impl cosmic::Application for CosmicLauncher {
                         let mut cmds = Vec::new();
 
                         while let Some(element) = self.queue.pop_front() {
-                            let updated = self.update(element);
-                            cmds.push(updated);
+                            let terminal =
+                                matches!(element, Message::CommitSwitch | Message::CancelSwitch);
+                            cmds.push(self.update(element));
+                            if terminal {
+                                return Task::batch(cmds);
+                            }
                         }
 
                         if self.alt_tab_released {
@@ -828,6 +973,36 @@ impl cosmic::Application for CosmicLauncher {
                     },
                 );
             }
+            Message::CommitSwitch | Message::CancelSwitch => {
+                let pending = std::mem::take(&mut self.queue);
+                let input = std::mem::take(&mut self.switch_input);
+                let task = if matches!(message, Message::CommitSwitch)
+                    && (self.input_value.is_empty()
+                        || self
+                            .launcher_items
+                            .get(self.focused)
+                            .is_some_and(|row| row.window.is_some()))
+                {
+                    self.update(Message::Activate(None))
+                } else {
+                    self.hide()
+                };
+                if !pending.is_empty() {
+                    self.queue = pending;
+                    self.switch_input = input;
+                    if let SwitchInput::Ordered {
+                        waiting_for_results,
+                        ..
+                    } = &mut self.switch_input
+                    {
+                        *waiting_for_results = true;
+                    }
+                    // Result IDs and MRU order belong to one backend search.
+                    self.start_switch_search();
+                }
+                return task;
+            }
+            Message::AltRelease if matches!(self.switch_input, SwitchInput::Ordered { .. }) => {}
             Message::AltRelease => {
                 if self.alt_tab {
                     if self.surface_state == SurfaceState::Visible {
@@ -862,8 +1037,15 @@ impl cosmic::Application for CosmicLauncher {
                     return Task::none();
                 }
             }
-            Details::ActivateAction { action, .. } => {
+            Details::ActivateAction { action, args } => {
                 debug!("ActivateAction {}", action);
+                if let [version, seat] = args.as_slice()
+                    && version == "ordered-switch-v1"
+                    && !seat.is_empty()
+                    && let Some(task) = self.switch_input(&action, seat)
+                {
+                    return task;
+                }
 
                 let Ok(cmd) = LauncherTasks::from_str(&action) else {
                     return Task::none();
@@ -1059,7 +1241,7 @@ impl cosmic::Application for CosmicLauncher {
                         )
                         .id(self.result_ids[i].clone())
                         .width(Length::Fill)
-                        .on_press(Message::Activate(Some(i)))
+                        .on_press(Message::ActivateRow(id, i))
                         .padding([8, 24])
                         .class(Button::Custom {
                             active: Box::new(move |focused, theme| {
@@ -1277,7 +1459,7 @@ impl cosmic::Application for CosmicLauncher {
                             .map(|n| (n.to_string(), ((n + 10) % 10) - 1))
                             .collect::<Vec<_>>();
                         nums.iter()
-                            .find_map(|n| (n.0 == c).then(|| Message::Activate(Some(n.1))))
+                            .find_map(|n| (n.0 == c).then(|| Message::ActivateRow(id, n.1)))
                     }
                     Key::Named(Named::ArrowUp) => {
                         Some(Message::KeyboardNav(keyboard_nav::Action::FocusPrevious))
@@ -1285,7 +1467,7 @@ impl cosmic::Application for CosmicLauncher {
                     Key::Named(Named::ArrowDown) => {
                         Some(Message::KeyboardNav(keyboard_nav::Action::FocusNext))
                     }
-                    Key::Named(Named::Escape) => Some(Message::Hide),
+                    Key::Named(Named::Escape) => Some(Message::Escape(id)),
                     Key::Named(Named::Tab) => Some(Message::TabPress),
                     Key::Named(Named::Backspace)
                         if matches!(status, Status::Ignored) && modifiers.is_empty() =>
@@ -1306,5 +1488,119 @@ impl cosmic::Application for CosmicLauncher {
                 _ => None,
             }),
         ])
+    }
+}
+
+#[cfg(test)]
+mod switcher_tests {
+    use super::*;
+    use cosmic::Application;
+
+    fn app() -> (CosmicLauncher, mpsc::Receiver<launcher::Request>) {
+        let (mut app, _) = CosmicLauncher::init(Core::default(), Args { subcommand: None });
+        let (tx, rx) = mpsc::channel(16);
+        app.tx = Some(tx);
+        (app, rx)
+    }
+
+    fn selected(rx: &mut mpsc::Receiver<launcher::Request>) -> Vec<u32> {
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|r| match r {
+                launcher::Request::Activate(id) => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn command(app: &mut CosmicLauncher, action: &str, seat: &str) {
+        let _ = app.dbus_activation(cosmic::dbus_activation::Message {
+            activation_token: None,
+            desktop_startup_id: None,
+            msg: Details::ActivateAction {
+                action: format!("\"{action}\""),
+                args: vec!["ordered-switch-v1".into(), seat.into()],
+            },
+        });
+    }
+
+    fn results(app: &mut CosmicLauncher, ids: [u32; 3]) {
+        let entries = ids
+            .into_iter()
+            .map(|id| SearchResult {
+                id,
+                name: id.to_string(),
+                description: String::new(),
+                icon: None,
+                category_icon: None,
+                window: Some((0, id)),
+            })
+            .collect();
+        let _ = app.update(Message::LauncherEvent(launcher::Event::Response(
+            pop_launcher::Response::Update(entries),
+        )));
+    }
+
+    #[test]
+    fn separate_gestures_before_results_commit_in_input_order() {
+        let (mut app, mut rx) = app();
+        for _ in 0..2 {
+            command(&mut app, "AltTab", "seat-0");
+            command(&mut app, "SwitcherCommit", "seat-0");
+        }
+        results(&mut app, [12, 11, 10]);
+        let mut activations = selected(&mut rx);
+        assert_eq!(activations, [11]);
+        assert_eq!(app.surface_state, SurfaceState::WaitingToBeShown);
+        results(&mut app, [12, 10, 11]);
+        activations.extend(selected(&mut rx));
+        assert_eq!(activations, [11, 10]);
+        assert_eq!(app.surface_state, SurfaceState::Hidden);
+    }
+
+    #[test]
+    fn held_gesture_ignores_raw_release_and_foreign_commit() {
+        let (mut app, mut rx) = app();
+        command(&mut app, "AltTab", "seat-0");
+        results(&mut app, [12, 11, 10]);
+        let _ = app.update(Message::AltRelease);
+        command(&mut app, "SwitcherCommit", "seat-1");
+        command(&mut app, "AltTab", "seat-0");
+        command(&mut app, "SwitcherCommit", "seat-0");
+        assert_eq!(selected(&mut rx), [12]);
+    }
+    #[test]
+    fn normal_text_search_is_not_a_switch_selection() {
+        let (mut app, mut rx) = app();
+        app.surface_state = SurfaceState::Visible;
+        for query in ["old", "new"] {
+            let _ = app.update(Message::InputChanged(query.into()));
+        }
+        results(&mut app, [5, 4, 3]);
+        command(&mut app, "AltTab", "seat-0");
+        let _ = app.update(Message::AltRelease);
+        command(&mut app, "SwitcherCommit", "seat-0");
+        assert!(
+            selected(&mut rx).is_empty(),
+            "stale row was activated before switch results"
+        );
+        results(&mut app, [8, 7, 6]);
+        results(&mut app, [12, 11, 10]);
+        assert_eq!(selected(&mut rx), [11]);
+    }
+    #[test]
+    fn closed_text_search_cannot_supply_a_pending_window_switch() {
+        let (mut app, mut rx) = app();
+        app.surface_state = SurfaceState::Visible;
+        let _ = app.update(Message::InputChanged("text".into()));
+        let _ = app.update(Message::Hide);
+        command(&mut app, "AltTab", "seat-0");
+        command(&mut app, "SwitcherCommit", "seat-0");
+        results(&mut app, [5, 4, 3]);
+        assert!(
+            selected(&mut rx).is_empty(),
+            "accepted a closed text search"
+        );
+        results(&mut app, [12, 11, 10]);
+        assert_eq!(selected(&mut rx), [11]);
     }
 }

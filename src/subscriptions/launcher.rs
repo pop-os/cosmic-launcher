@@ -107,8 +107,14 @@ pub fn service() -> impl Stream<Item = Event> + MaybeSend {
         while let Some(request) = requests_rx.recv().await {
             match request {
                 Request::Search(s) => {
-                    if let Some((client, _)) = client_request(&responses_tx, client) {
-                        let _res = client.send(pop_launcher::Request::Search(s)).await;
+                    let sent = match client_request(&responses_tx, client) {
+                        Some((client, _)) => {
+                            client.send(pop_launcher::Request::Search(s)).await.is_ok()
+                        }
+                        None => false,
+                    };
+                    if !sent {
+                        let _ = responses_tx.send(Event::ServiceIsClosed).await;
                     }
                 }
                 Request::Activate(i) => {
