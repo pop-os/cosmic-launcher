@@ -19,7 +19,7 @@ pub enum Request {
 
 #[derive(Debug, Clone)]
 pub enum Event {
-    Started(mpsc::Sender<Request>),
+    Started(mpsc::UnboundedSender<Request>),
     Response(pop_launcher::Response),
     ServiceIsClosed,
 }
@@ -96,7 +96,7 @@ fn client_request<'a>(
 }
 
 pub fn service() -> impl Stream<Item = Event> + MaybeSend {
-    let (requests_tx, mut requests_rx) = mpsc::channel(4);
+    let (requests_tx, mut requests_rx) = mpsc::unbounded_channel();
     let (responses_tx, responses_rx) = mpsc::channel(4);
 
     let service_future = async move {
