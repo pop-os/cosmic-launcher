@@ -152,7 +152,7 @@ pub struct CosmicLauncher {
     surface_state: SurfaceState,
     launcher_items: Vec<SearchResult>,
     launcher_item_icon_handles: Vec<Option<cosmic::widget::icon::Handle>>,
-    tx: Option<mpsc::Sender<launcher::Request>>,
+    tx: Option<mpsc::UnboundedSender<launcher::Request>>,
     menu: Option<(u32, Vec<ContextOption>)>,
     cursor_position: Option<Point<f32>>,
     focused: usize,
@@ -204,7 +204,7 @@ impl CosmicLauncher {
     fn request(&self, r: launcher::Request) {
         debug!("request: {:?}", r);
         if let Some(tx) = &self.tx {
-            if let Err(e) = tx.blocking_send(r) {
+            if let Err(e) = tx.send(r) {
                 error!("tx: {e}");
             }
         } else {
