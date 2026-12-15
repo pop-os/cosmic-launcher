@@ -57,11 +57,11 @@ tokio = { version = "1.49.0", features = ["sync", "rt"] }
 clap = { version = "4.5.56", features = ["derive"] }
 zbus = { version = "6.2.1", default-features = false, features = ["tokio"] }
 
-# [patch."https://github.com/pop-os/libcosmic/"]
-# cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "cosmic-launch" }
-# cosmic-launch = { git = "https://github.com/pop-os/libcosmic//", branch = "cosmic-launch" }
-# cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "cosmic-launch" }
-# libcosmic = { git = "https://github.com/pop-os/libcosmic//", branch = "cosmic-launch" }
+[patch."https://github.com/pop-os/libcosmic/"]
+cosmic-config = { git = "https://github.com/pop-os/libcosmic//", branch = "directional-nav" }
+cosmic-launch = { git = "https://github.com/pop-os/libcosmic//", branch = "directional-nav" }
+cosmic-theme = { git = "https://github.com/pop-os/libcosmic//", branch = "directional-nav" }
+libcosmic = { git = "https://github.com/pop-os/libcosmic//", branch = "directional-nav" }
 
 # libcosmic = { path = "../libcosmic" }
 # cosmic-config = { path = "../libcosmic/cosmic-config" }
