@@ -84,9 +84,9 @@ pub enum LauncherTasks {
     #[clap(about = "Close the launcher if open")]
     Close,
     #[clap(about = "Switch to the next window of the current application")]
-    AltBacktick,
+    AppWindowNext,
     #[clap(about = "Switch to the previous window of the current application")]
-    ShiftAltBacktick,
+    AppWindowPrev,
 }
 
 impl Display for LauncherTasks {
@@ -163,7 +163,7 @@ pub struct CosmicLauncher {
     last_hide: Instant,
     alt_tab: bool,
     alt_tab_released: bool,
-    alt_backtick: Option<String>,
+    app_window_filter: Option<String>,
     window_id: window::Id,
     queue: VecDeque<Message>,
     result_ids: Vec<Id>,
@@ -200,8 +200,8 @@ pub enum Message {
     ),
     AltTab,
     ShiftAltTab,
-    AltBacktick,
-    ShiftAltBacktick,
+    AppWindowNext,
+    AppWindowPrev,
     Opened(Size, window::Id),
     AltRelease,
     Overlap(OverlapNotifyEvent),
@@ -282,7 +282,7 @@ impl CosmicLauncher {
         self.focused = 0;
         self.alt_tab = false;
         self.alt_tab_released = false;
-        self.alt_backtick = None;
+        self.app_window_filter = None;
         self.queue.clear();
         self.hand_over.clear();
 
@@ -417,7 +417,7 @@ impl cosmic::Application for CosmicLauncher {
             last_hide: Instant::now(),
             alt_tab: false,
             alt_tab_released: false,
-            alt_backtick: None,
+            app_window_filter: None,
             window_id: SurfaceId::unique(),
             queue: VecDeque::new(),
             result_ids: (0..10)
@@ -478,7 +478,7 @@ impl cosmic::Application for CosmicLauncher {
                 }
             }
             Message::Activate(i) => {
-                let alt_tab = self.alt_tab || self.alt_backtick.is_some();
+                let alt_tab = self.alt_tab || self.app_window_filter.is_some();
                 if let Some(item) = self.launcher_items.get(i.unwrap_or(self.focused)) {
                     self.request(launcher::Request::Activate(item.id));
                     if alt_tab {
@@ -606,15 +606,15 @@ impl cosmic::Application for CosmicLauncher {
                             a.cmp(&b)
                         });
 
-                        // Filter for Alt-Backtick mode: show only windows of the current application
-                        if let Some(ref app_name) = self.alt_backtick {
+                        // Filter for App window switching: show only windows of the focused app
+                        if let Some(ref app_name) = self.app_window_filter {
                             if app_name.is_empty() {
                                 // First invocation: determine current app from first window
                                 if let Some(first_window) =
                                     list.iter().find(|item| item.window.is_some())
                                 {
                                     let app_name_to_filter = first_window.name.clone();
-                                    self.alt_backtick = Some(app_name_to_filter.clone());
+                                    self.app_window_filter = Some(app_name_to_filter.clone());
                                     list.retain(|item| {
                                         item.window.is_some() && item.name == app_name_to_filter
                                     });
@@ -866,7 +866,7 @@ impl cosmic::Application for CosmicLauncher {
                     },
                 );
             }
-            Message::AltBacktick => {
+            Message::AppWindowNext => {
                 self.focus_next();
                 return operation::snap_to(
                     SCROLLABLE.clone(),
@@ -879,7 +879,7 @@ impl cosmic::Application for CosmicLauncher {
                     },
                 );
             }
-            Message::ShiftAltBacktick => {
+            Message::AppWindowPrev => {
                 self.focus_previous();
                 return operation::snap_to(
                     SCROLLABLE.clone(),
@@ -893,7 +893,7 @@ impl cosmic::Application for CosmicLauncher {
                 );
             }
             Message::AltRelease => {
-                if self.alt_tab || self.alt_backtick.is_some() {
+                if self.alt_tab || self.app_window_filter.is_some() {
                     if self.surface_state == SurfaceState::Visible {
                         debug!("alt modifier released; activating focused item");
                         return self.update(Message::Activate(None));
@@ -979,23 +979,23 @@ impl cosmic::Application for CosmicLauncher {
                     LauncherTasks::Close => {
                         return self.update(Message::Hide);
                     }
-                    LauncherTasks::AltBacktick => {
-                        if self.alt_backtick.is_some() {
-                            return self.update(Message::AltBacktick);
+                    LauncherTasks::AppWindowNext => {
+                        if self.app_window_filter.is_some() {
+                            return self.update(Message::AppWindowNext);
                         }
 
-                        self.alt_backtick = Some(String::new());
+                        self.app_window_filter = Some(String::new());
                         self.request(launcher::Request::Search(String::new()));
-                        self.queue.push_back(Message::AltBacktick);
+                        self.queue.push_back(Message::AppWindowNext);
                     }
-                    LauncherTasks::ShiftAltBacktick => {
-                        if self.alt_backtick.is_some() {
-                            return self.update(Message::ShiftAltBacktick);
+                    LauncherTasks::AppWindowPrev => {
+                        if self.app_window_filter.is_some() {
+                            return self.update(Message::AppWindowPrev);
                         }
 
-                        self.alt_backtick = Some(String::new());
+                        self.app_window_filter = Some(String::new());
                         self.request(launcher::Request::Search(String::new()));
-                        self.queue.push_back(Message::ShiftAltBacktick);
+                        self.queue.push_back(Message::AppWindowPrev);
                     }
                 }
             }
@@ -1072,7 +1072,7 @@ impl cosmic::Application for CosmicLauncher {
 
                     let mut button_content = Vec::new();
                     if !self.alt_tab
-                        && self.alt_backtick.is_none()
+                        && self.app_window_filter.is_none()
                         && let Some(source) = item.category_icon.as_ref()
                     {
                         let icon_handle = match source {
@@ -1212,7 +1212,7 @@ impl cosmic::Application for CosmicLauncher {
                 })
                 .collect();
 
-            let mut content = if self.alt_tab || self.alt_backtick.is_some() {
+            let mut content = if self.alt_tab || self.app_window_filter.is_some() {
                 Column::new()
                     .max_width(600)
                     .spacing(16)
