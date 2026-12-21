@@ -478,7 +478,7 @@ impl cosmic::Application for CosmicLauncher {
                 }
             }
             Message::Activate(i) => {
-                let alt_tab = self.alt_tab;
+                let alt_tab = self.alt_tab || self.alt_backtick.is_some();
                 if let Some(item) = self.launcher_items.get(i.unwrap_or(self.focused)) {
                     self.request(launcher::Request::Activate(item.id));
                     if alt_tab {
