@@ -83,6 +83,10 @@ pub enum LauncherTasks {
     Input { input: Option<String> },
     #[clap(about = "Close the launcher if open")]
     Close,
+    #[clap(about = "Switch to the next window of the current application")]
+    AppWindowNext,
+    #[clap(about = "Switch to the previous window of the current application")]
+    AppWindowPrev,
 }
 
 impl Display for LauncherTasks {
@@ -159,6 +163,7 @@ pub struct CosmicLauncher {
     last_hide: Instant,
     alt_tab: bool,
     alt_tab_released: bool,
+    app_window_filter: Option<String>,
     window_id: window::Id,
     queue: VecDeque<Message>,
     result_ids: Vec<Id>,
@@ -195,6 +200,8 @@ pub enum Message {
     ),
     AltTab,
     ShiftAltTab,
+    AppWindowNext,
+    AppWindowPrev,
     Opened(Size, window::Id),
     AltRelease,
     Overlap(OverlapNotifyEvent),
@@ -275,6 +282,7 @@ impl CosmicLauncher {
         self.focused = 0;
         self.alt_tab = false;
         self.alt_tab_released = false;
+        self.app_window_filter = None;
         self.queue.clear();
         self.hand_over.clear();
 
@@ -409,6 +417,7 @@ impl cosmic::Application for CosmicLauncher {
             last_hide: Instant::now(),
             alt_tab: false,
             alt_tab_released: false,
+            app_window_filter: None,
             window_id: SurfaceId::unique(),
             queue: VecDeque::new(),
             result_ids: (0..10)
@@ -469,7 +478,7 @@ impl cosmic::Application for CosmicLauncher {
                 }
             }
             Message::Activate(i) => {
-                let alt_tab = self.alt_tab;
+                let alt_tab = self.alt_tab || self.app_window_filter.is_some();
                 if let Some(item) = self.launcher_items.get(i.unwrap_or(self.focused)) {
                     self.request(launcher::Request::Activate(item.id));
                     if alt_tab {
@@ -596,6 +605,35 @@ impl cosmic::Application for CosmicLauncher {
                             let b = i32::from(b.window.is_none());
                             a.cmp(&b)
                         });
+
+                        // Filter for App window switching: show only windows of the focused app
+                        if let Some(ref app_name) = self.app_window_filter {
+                            if app_name.is_empty() {
+                                // First invocation: determine current app from first window
+                                if let Some(first_window) =
+                                    list.iter().find(|item| item.window.is_some())
+                                {
+                                    let app_name_to_filter = first_window.name.clone();
+                                    self.app_window_filter = Some(app_name_to_filter.clone());
+                                    list.retain(|item| {
+                                        item.window.is_some() && item.name == app_name_to_filter
+                                    });
+                                } else {
+                                    return self.hide(); // No windows found
+                                }
+                            } else {
+                                // Already have app name, filter by it
+                                let app_name_clone = app_name.clone();
+                                list.retain(|item| {
+                                    item.window.is_some() && item.name == app_name_clone
+                                });
+                            }
+
+                            if list.is_empty() {
+                                return self.hide();
+                            }
+                        }
+
                         self.launcher_items.splice(.., list);
                         if self.result_ids.len() < self.launcher_items.len() {
                             self.result_ids.extend(
@@ -828,15 +866,41 @@ impl cosmic::Application for CosmicLauncher {
                     },
                 );
             }
+            Message::AppWindowNext => {
+                self.focus_next();
+                return operation::snap_to(
+                    SCROLLABLE.clone(),
+                    RelativeOffset {
+                        x: None,
+                        y: Some(
+                            (self.focused as f32 / (self.launcher_items.len() as f32 - 1.).max(1.))
+                                .max(0.0),
+                        ),
+                    },
+                );
+            }
+            Message::AppWindowPrev => {
+                self.focus_previous();
+                return operation::snap_to(
+                    SCROLLABLE.clone(),
+                    RelativeOffset {
+                        x: None,
+                        y: Some(
+                            (self.focused as f32 / (self.launcher_items.len() as f32 - 1.).max(1.))
+                                .max(0.0),
+                        ),
+                    },
+                );
+            }
             Message::AltRelease => {
-                if self.alt_tab {
+                if self.alt_tab || self.app_window_filter.is_some() {
                     if self.surface_state == SurfaceState::Visible {
-                        debug!("alt-tab modifier released; activating focused item");
+                        debug!("alt modifier released; activating focused item");
                         return self.update(Message::Activate(None));
                     }
 
                     debug!(
-                        "alt-tab modifier released before launcher was visible; deferring activation"
+                        "alt modifier released before launcher was visible; deferring activation"
                     );
                     self.alt_tab_released = true;
                 }
@@ -915,6 +979,24 @@ impl cosmic::Application for CosmicLauncher {
                     LauncherTasks::Close => {
                         return self.update(Message::Hide);
                     }
+                    LauncherTasks::AppWindowNext => {
+                        if self.app_window_filter.is_some() {
+                            return self.update(Message::AppWindowNext);
+                        }
+
+                        self.app_window_filter = Some(String::new());
+                        self.request(launcher::Request::Search(String::new()));
+                        self.queue.push_back(Message::AppWindowNext);
+                    }
+                    LauncherTasks::AppWindowPrev => {
+                        if self.app_window_filter.is_some() {
+                            return self.update(Message::AppWindowPrev);
+                        }
+
+                        self.app_window_filter = Some(String::new());
+                        self.request(launcher::Request::Search(String::new()));
+                        self.queue.push_back(Message::AppWindowPrev);
+                    }
                 }
             }
             Details::Open { .. } => {}
@@ -990,6 +1072,7 @@ impl cosmic::Application for CosmicLauncher {
 
                     let mut button_content = Vec::new();
                     if !self.alt_tab
+                        && self.app_window_filter.is_none()
                         && let Some(source) = item.category_icon.as_ref()
                     {
                         let icon_handle = match source {
@@ -1129,7 +1212,7 @@ impl cosmic::Application for CosmicLauncher {
                 })
                 .collect();
 
-            let mut content = if self.alt_tab {
+            let mut content = if self.alt_tab || self.app_window_filter.is_some() {
                 Column::new()
                     .max_width(600)
                     .spacing(16)
