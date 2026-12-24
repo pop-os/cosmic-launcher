@@ -1390,4 +1390,27 @@ impl cosmic::Application for CosmicLauncher {
             }),
         ])
     }
+
+    fn directional_navigation(
+        &mut self,
+        dir: cosmic::direction::Direction,
+        window_id: window::Id,
+        input: cosmic::direction::DirectionalInput,
+    ) -> Option<Task<Self::Message>> {
+        if let cosmic::direction::DirectionalInput::Gamepad(_) = input {
+            return match dir {
+                cosmic::direction::Direction::Up => Some(cosmic::task::message(
+                    Message::KeyboardNav(keyboard_nav::Action::FocusPrevious),
+                )),
+                cosmic::direction::Direction::Down => Some(cosmic::task::message(
+                    Message::KeyboardNav(keyboard_nav::Action::FocusNext),
+                )),
+                cosmic::direction::Direction::Right => {
+                    Some(cosmic::task::message(Message::TabPress))
+                }
+                _ => Some(cosmic::task::none()),
+            };
+        }
+        None
+    }
 }
